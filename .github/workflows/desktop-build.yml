@@ -43,7 +43,7 @@ jobs:
           node-version: 22
 
       - name: Install project dependencies
-        run: npm install --no-audit --no-fund
+        run: npm install --legacy-peer-deps --no-audit --no-fund
 
       - name: TypeScript typecheck
         run: npm run lint
@@ -55,7 +55,7 @@ jobs:
         run: npm run build:server
 
       - name: Install Electron & electron-builder
-        run: npm install --no-save --no-audit --no-fund electron electron-builder
+        run: npm install --no-save --legacy-peer-deps --no-audit --no-fund electron electron-builder
 
       - name: Package desktop application
         run: npx electron-builder --config electron-builder.yml ${{ matrix.platform_flag }} --publish never
