@@ -1,0 +1,6 @@
+{
+  "name": "KodaDesk",
+  "description": "Десктоп-трекер проектов и задач с интеграцией OpenCode провайдера, автоматическим созданием задач и AI-анализом прогресса",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

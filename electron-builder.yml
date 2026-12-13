@@ -1,0 +1,54 @@
+appId: com.kodadesk.app
+productName: KodaDesk
+copyright: Copyright © 2026 KodaDesk
+
+directories:
+  output: release
+
+extraMetadata:
+  main: electron/main.cjs
+
+asar: true
+asarUnpack:
+  - dist/**/*
+
+files:
+  - dist/**/*
+  - electron/main.cjs
+  - electron/server.cjs
+  - package.json
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+
+mac:
+  category: public.app-category.developer-tools
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+    - target: zip
+      arch:
+        - arm64
+        - x64
+
+linux:
+  category: Development
+  target:
+    - target: AppImage
+      arch:
+        - x64
+    - target: deb
+      arch:
+        - x64

@@ -1,0 +1,407 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated workspace user profile",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "createdAt", "updatedAt"]
+    },
+    "OpenCodeConfig": {
+      "title": "OpenCodeConfig",
+      "description": "User OpenCode provider connection preferences",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["builtin_gemini", "local_server", "zen_gateway"]
+        },
+        "serverUrl": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "providerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "modelId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "workspacePath": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "autoSyncProgress": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "mode", "providerId", "modelId", "autoSyncProgress", "createdAt", "updatedAt"]
+    },
+    "Project": {
+      "title": "Project",
+      "description": "Engineering project workspace",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "key": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 10,
+          "pattern": "^[A-Z0-9]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "activeSprintName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "taskCounter": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "key", "name", "description", "activeSprintName", "taskCounter", "createdAt", "updatedAt"]
+    },
+    "Task": {
+      "title": "Task",
+      "description": "Project issue or task item",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "issueKey": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 20,
+          "pattern": "^[A-Z0-9]+-[0-9]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "status": {
+          "type": "string",
+          "enum": ["backlog", "todo", "in_progress", "in_review", "done"]
+        },
+        "priority": {
+          "type": "string",
+          "enum": ["low", "medium", "high", "critical"]
+        },
+        "type": {
+          "type": "string",
+          "enum": ["feature", "bug", "chore", "research"]
+        },
+        "storyPoints": {
+          "type": "integer"
+        },
+        "sprintName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "assigneeName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "progressPercent": {
+          "type": "integer"
+        },
+        "subtasks": {
+          "type": "array",
+          "description": "Bounded checklist of subtasks"
+        },
+        "tags": {
+          "type": "array",
+          "description": "Bounded list of labels"
+        },
+        "aiGenerated": {
+          "type": "boolean"
+        },
+        "opencodeSessionId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "opencodeStatus": {
+          "type": "string",
+          "enum": ["none", "queued", "running", "completed", "failed"]
+        },
+        "opencodeSummary": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "projectId",
+        "ownerId",
+        "issueKey",
+        "title",
+        "description",
+        "status",
+        "priority",
+        "type",
+        "storyPoints",
+        "sprintName",
+        "assigneeName",
+        "progressPercent",
+        "subtasks",
+        "tags",
+        "aiGenerated",
+        "opencodeSessionId",
+        "opencodeStatus",
+        "opencodeSummary",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ProgressReport": {
+      "title": "ProgressReport",
+      "description": "AI-generated sprint and project progress analysis",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "health": {
+          "type": "string",
+          "enum": ["on_track", "at_risk", "blocked"]
+        },
+        "completionRate": {
+          "type": "integer"
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 3000
+        },
+        "bottlenecks": {
+          "type": "array"
+        },
+        "recommendations": {
+          "type": "array"
+        },
+        "providerUsed": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "projectId",
+        "ownerId",
+        "health",
+        "completionRate",
+        "summary",
+        "bottlenecks",
+        "recommendations",
+        "providerUsed",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "OpenCodeSession": {
+      "title": "OpenCodeSession",
+      "description": "Tracked OpenCode agent dispatch session",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "taskId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "taskKey": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "externalSessionId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "providerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "modelId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "prompt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "output": {
+          "type": "string",
+          "maxLength": 8000
+        },
+        "status": {
+          "type": "string",
+          "enum": ["queued", "running", "completed", "failed"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "projectId",
+        "ownerId",
+        "taskId",
+        "taskKey",
+        "externalSessionId",
+        "providerId",
+        "modelId",
+        "prompt",
+        "output",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile documents"
+    },
+    "/users/{userId}/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/OpenCodeConfig" },
+      "description": "User OpenCode provider configuration"
+    },
+    "/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/Project" },
+      "description": "User-owned project workspaces"
+    },
+    "/projects/{projectId}/tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/Task" },
+      "description": "Tasks belonging to a project"
+    },
+    "/projects/{projectId}/progressReports/{reportId}": {
+      "schema": { "$ref": "#/entities/ProgressReport" },
+      "description": "AI-generated progress tracking snapshots for a project"
+    },
+    "/projects/{projectId}/opencodeSessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/OpenCodeSession" },
+      "description": "OpenCode provider agent sessions linked to project tasks"
+    }
+  }
+}

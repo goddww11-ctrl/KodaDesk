@@ -1,0 +1,47 @@
+name: CI — Build & Verify
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build-and-verify:
+    name: Typecheck, Lint Rules & Web Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: TypeScript typecheck
+        run: npm run lint
+
+      - name: Lint Firestore security rules
+        run: npx eslint firestore.rules
+
+      - name: Build frontend bundle (Vite)
+        run: npm run build
+
+      - name: Build desktop server bundle (esbuild)
+        run: npm run build:server
+
+      - name: Upload web & server build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kodadesk-web-bundle
+          path: |
+            dist/
+            electron/server.cjs
+            package.json
+          retention-days: 14
