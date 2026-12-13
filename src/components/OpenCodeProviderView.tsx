@@ -67,6 +67,10 @@ export const OpenCodeProviderView: React.FC<OpenCodeProviderViewProps> = ({
   const [providerId, setProviderId] = useState(config.providerId || 'google');
   const [modelId, setModelId] = useState(config.modelId || 'gemini-4-hydrogen');
   const [workspacePath, setWorkspacePath] = useState(config.workspacePath || '');
+  const [gitBranch, setGitBranch] = useState(config.gitBranch || '');
+  const [timeoutSec, setTimeoutSec] = useState<number>(
+    Math.round((Number(config.timeoutMs) || 25000) / 1000),
+  );
   const [autoSyncProgress, setAutoSyncProgress] = useState(config.autoSyncProgress);
   const [catalog, setCatalog] = useState<OpenCodeProviderCatalogItem[]>(DEFAULT_CATALOG);
   const [checking, setChecking] = useState(false);
@@ -144,6 +148,8 @@ export const OpenCodeProviderView: React.FC<OpenCodeProviderViewProps> = ({
         providerId,
         modelId,
         workspacePath,
+        gitBranch,
+        timeoutMs: Math.min(120, Math.max(5, Number(timeoutSec) || 25)) * 1000,
         autoSyncProgress,
       });
       setProbeResult({
@@ -302,6 +308,37 @@ export const OpenCodeProviderView: React.FC<OpenCodeProviderViewProps> = ({
               ))}
             </select>
           </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5">
+              Ветка Git (контекст для OpenCode)
+            </label>
+            <input
+              type="text"
+              value={gitBranch}
+              onChange={(e) => setGitBranch(e.target.value)}
+              placeholder="main"
+              className="w-full text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 px-3 py-2.5"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5">
+              Таймаут выполнения OpenCode
+            </label>
+            <select
+              value={timeoutSec}
+              onChange={(e) => setTimeoutSec(Number(e.target.value) || 25)}
+              className="w-full text-xs font-mono tabular-nums rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 px-3 py-2.5"
+            >
+              <option value={15}>15 сек (быстрый отклик)</option>
+              <option value={25}>25 сек (по умолчанию)</option>
+              <option value={45}>45 сек (средние задачи)</option>
+              <option value={60}>60 сек (сложный анализ)</option>
+              <option value={90}>90 сек (длинные сессии)</option>
+              <option value={120}>120 сек (максимум)</option>
+            </select>
+          </div>
         </div>
 
         <label className="flex items-center gap-2.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
@@ -421,10 +458,18 @@ export const OpenCodeProviderView: React.FC<OpenCodeProviderViewProps> = ({
                           ? 'text-emerald-600 dark:text-emerald-400'
                           : sess.status === 'failed'
                             ? 'text-red-600 dark:text-red-400'
-                            : 'text-blue-600 dark:text-blue-400'
+                            : sess.status === 'cancelled'
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : 'text-blue-600 dark:text-blue-400'
                       }`}
                     >
-                      {sess.status === 'completed' ? 'Выполнено' : sess.status}
+                      {sess.status === 'completed'
+                        ? 'Выполнено'
+                        : sess.status === 'failed'
+                          ? 'Ошибка'
+                          : sess.status === 'cancelled'
+                            ? 'Отменено'
+                            : sess.status}
                     </span>
                   </div>
 

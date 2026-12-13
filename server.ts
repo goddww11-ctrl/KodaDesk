@@ -1,10 +1,21 @@
 import express from 'express';
-import type { Request, Response } from 'express';
+import type { Express, Request, Response } from 'express';
 import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import {
+  clampOpenCodeTimeout,
+  createIdempotentDispatchRegistry,
+  createOpenCodeCancelledError,
+  extractJsonObject,
+  formatAiHttpError,
+  isCancelledError,
+  isTransientAiError,
+  validateSafeOpenCodeUrl,
+  type IdempotentDispatchRegistry,
+} from './server/opencodeLifecycle.ts';
 
 dotenv.config();
 
@@ -43,135 +54,122 @@ function getGeminiClient(): GoogleGenAI {
   });
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function isTransientAiError(err: unknown): boolean {
-  const raw = err instanceof Error ? err.message : String(err);
-  const lower = raw.toLowerCase();
-  return (
-    lower.includes('503') ||
-    lower.includes('unavailable') ||
-    lower.includes('high demand') ||
-    lower.includes('overloaded') ||
-    lower.includes('429') ||
-    lower.includes('resource_exhausted') ||
-    lower.includes('econnreset') ||
-    lower.includes('etimedout') ||
-    lower.includes('"code":500')
-  );
-}
-
-function formatAiHttpError(err: unknown, fallbackMessage: string): { status: number; message: string } {
-  const raw = err instanceof Error ? err.message : String(err);
-  let code = 500;
-  let apiStatus = '';
-  let apiMessage = raw;
-
-  try {
-    const parsed = JSON.parse(raw) as {
-      error?: { code?: number; status?: string; message?: string };
-    };
-    if (parsed?.error) {
-      code = Number(parsed.error.code) || 500;
-      apiStatus = String(parsed.error.status || '');
-      apiMessage = String(parsed.error.message || raw);
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(createOpenCodeCancelledError());
+      return;
     }
-  } catch {
-    // plain text error
-  }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createOpenCodeCancelledError());
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
-  if (code === 503 || apiStatus === 'UNAVAILABLE' || raw.includes('503') || raw.includes('UNAVAILABLE')) {
-    return {
-      status: 503,
-      message:
-        'AI-модель временно перегружена (503 UNAVAILABLE). Повторите попытку через пару секунд или выберите OpenCode провайдер.',
+function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  message: string,
+  signal?: AbortSignal,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(createOpenCodeCancelledError());
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      reject(new Error(message));
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createOpenCodeCancelledError());
     };
-  }
-  if (code === 429 || apiStatus === 'RESOURCE_EXHAUSTED' || raw.includes('429')) {
-    return {
-      status: 429,
-      message:
-        'Достигнут лимит запросов к AI (429 RESOURCE_EXHAUSTED). Подождите немного или используйте OpenCode провайдер.',
-    };
-  }
-  if (
-    code === 403 ||
-    apiStatus === 'PERMISSION_DENIED' ||
-    raw.includes('API_KEY_INVALID') ||
-    raw.includes('PERMISSION_DENIED')
-  ) {
-    return {
-      status: 403,
-      message: 'Доступ к Gemini API отклонён. Проверьте GEMINI_API_KEY в Settings > Secrets.',
-    };
-  }
+    signal?.addEventListener('abort', onAbort, { once: true });
 
-  return {
-    status: code >= 400 && code < 600 ? code : 500,
-    message: apiMessage || fallbackMessage,
-  };
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
 async function generateWithRetry(params: {
   contents: string;
   config?: Record<string, unknown>;
+  timeoutMs?: number;
+  signal?: AbortSignal;
 }): Promise<{ text: string; modelLabel: string }> {
+  if (params.signal?.aborted) {
+    throw createOpenCodeCancelledError();
+  }
   const ai = getGeminiClient();
+  const attemptTimeoutMs = clampOpenCodeTimeout(params.timeoutMs, 22000);
   const candidates = [
-    { model: 'gemini-4-hydrogen', label: 'Встроенный AI (Gemini 4 Hydrogen)', retries: 3 },
-    { model: 'gemini-3.5-flash-lite', label: 'Встроенный AI (Gemini 3.5 Flash Lite)', retries: 2 },
+    { model: 'gemini-4-hydrogen', label: 'Встроенный AI (Gemini 4 Hydrogen)', retries: 2 },
+    { model: 'gemini-3.5-flash-lite', label: 'Встроенный AI (Gemini 3.5 Flash Lite)', retries: 1 },
   ];
 
   let lastError: unknown;
   for (const candidate of candidates) {
     for (let attempt = 0; attempt < candidate.retries; attempt++) {
+      if (params.signal?.aborted) {
+        throw createOpenCodeCancelledError();
+      }
       try {
-        const response = await ai.models.generateContent({
-          model: candidate.model,
-          contents: params.contents,
-          config: params.config,
-        });
+        const effectiveConfig =
+          candidate.model === 'gemini-4-hydrogen' && !params.config?.thinkingConfig
+            ? {
+                ...(params.config || {}),
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              }
+            : params.config;
+
+        const response = await withTimeout(
+          ai.models.generateContent({
+            model: candidate.model,
+            contents: params.contents,
+            config: effectiveConfig,
+          }),
+          attemptTimeoutMs,
+          'Таймаут ожидания ответа от AI-модели.',
+          params.signal,
+        );
         return {
           text: response.text || '',
           modelLabel: candidate.label,
         };
       } catch (err) {
         lastError = err;
+        if (isCancelledError(err) || params.signal?.aborted) {
+          throw createOpenCodeCancelledError();
+        }
         if (!isTransientAiError(err)) {
           throw err;
         }
         if (attempt < candidate.retries - 1) {
-          const delayMs = 600 * Math.pow(2, attempt) + Math.floor(Math.random() * 250);
-          await sleep(delayMs);
+          const delayMs = 450 * Math.pow(2, attempt) + Math.floor(Math.random() * 150);
+          await sleep(delayMs, params.signal);
         }
       }
     }
   }
 
   throw lastError;
-}
-
-function validateSafeOpenCodeUrl(rawUrl: string): URL {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl.trim());
-  } catch {
-    throw new Error('Некорректный формат URL сервера OpenCode.');
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error('Разрешены только протоколы HTTP и HTTPS.');
-  }
-  const host = parsed.hostname.toLowerCase();
-  if (
-    host === '169.254.169.254' ||
-    host === 'metadata.google.internal' ||
-    host.startsWith('169.254.')
-  ) {
-    throw new Error('Указанный хост заблокирован политикой безопасности.');
-  }
-  return parsed;
 }
 
 function buildOpenCodeHeaders(): Record<string, string> {
@@ -189,26 +187,57 @@ function buildOpenCodeHeaders(): Record<string, string> {
   return headers;
 }
 
+function createScopedAbortSignal(timeoutMs: number, externalSignal?: AbortSignal) {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error('Таймаут ожидания ответа OpenCode.'));
+  }, timeoutMs);
+
+  const onExternalAbort = () => {
+    controller.abort(createOpenCodeCancelledError());
+  };
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      clearTimeout(timer);
+      throw createOpenCodeCancelledError();
+    }
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  return {
+    signal: controller.signal,
+    wasTimedOut: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+    },
+  };
+}
+
 async function callOpenCodeText(
   mode: string,
   serverUrl: string,
   providerId: string,
   modelId: string,
   prompt: string,
+  options?: { timeoutMs?: number; signal?: AbortSignal },
 ): Promise<{ text: string; sessionId: string }> {
   const parsed = validateSafeOpenCodeUrl(serverUrl);
   const cleanBase = parsed.toString().replace(/\/+$/, '');
   const headers = buildOpenCodeHeaders();
+  const timeoutMs = clampOpenCodeTimeout(options?.timeoutMs, 25000);
+  const scope = createScopedAbortSignal(timeoutMs, options?.signal);
 
-  if (mode === 'local_server') {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 25000);
-    try {
+  try {
+    if (mode === 'local_server') {
       const createRes = await fetch(`${cleanBase}/session`, {
         method: 'POST',
         headers,
         body: JSON.stringify({ title: 'KodaDesk AI Request' }),
-        signal: controller.signal,
+        signal: scope.signal,
       });
       if (!createRes.ok) {
         const errBody = await createRes.text().catch(() => '');
@@ -224,7 +253,7 @@ async function callOpenCodeText(
           model: { providerID: providerId, modelID: modelId },
           parts: [{ type: 'text', text: prompt }],
         }),
-        signal: controller.signal,
+        signal: scope.signal,
       });
       if (!msgRes.ok) {
         const errBody = await msgRes.text().catch(() => '');
@@ -240,15 +269,9 @@ async function callOpenCodeText(
           .map((p) => p.text)
           .join('\n') || JSON.stringify(msgData);
       return { text, sessionId };
-    } finally {
-      clearTimeout(timer);
     }
-  }
 
-  // OpenCode Zen / OpenAI-compatible gateway
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 25000);
-  try {
+    // OpenCode Zen / OpenAI-compatible gateway
     const endpoint = cleanBase.endsWith('/chat/completions')
       ? cleanBase
       : `${cleanBase}/chat/completions`;
@@ -259,7 +282,7 @@ async function callOpenCodeText(
         model: modelId.includes('/') ? modelId : `${providerId}/${modelId}`,
         messages: [{ role: 'user', content: prompt }],
       }),
-      signal: controller.signal,
+      signal: scope.signal,
     });
     if (!res.ok) {
       const errBody = await res.text().catch(() => '');
@@ -271,23 +294,17 @@ async function callOpenCodeText(
     };
     const text = data.choices?.[0]?.message?.content || '';
     return { text, sessionId: data.id || `zen-${Date.now()}` };
+  } catch (err) {
+    if (scope.wasTimedOut()) {
+      throw new Error('Таймаут ожидания ответа от OpenCode-сервера.');
+    }
+    if (options?.signal?.aborted) {
+      throw createOpenCodeCancelledError();
+    }
+    throw err;
   } finally {
-    clearTimeout(timer);
+    scope.cleanup();
   }
-}
-
-function extractJsonObject(raw: string): string {
-  const trimmed = raw.trim();
-  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenceMatch && fenceMatch[1]) {
-    return fenceMatch[1].trim();
-  }
-  const firstBrace = trimmed.indexOf('{');
-  const lastBrace = trimmed.lastIndexOf('}');
-  if (firstBrace !== -1 && lastBrace > firstBrace) {
-    return trimmed.slice(firstBrace, lastBrace + 1);
-  }
-  return trimmed;
 }
 
 const DEFAULT_OPENCODE_CATALOG = [
@@ -326,8 +343,12 @@ const DEFAULT_OPENCODE_CATALOG = [
   },
 ];
 
-async function startServer() {
+export async function createApp(options?: {
+  withFrontend?: boolean;
+  dispatchRegistry?: IdempotentDispatchRegistry;
+}): Promise<Express> {
   const app = express();
+  const dispatchRegistry = options?.dispatchRegistry || createIdempotentDispatchRegistry();
   app.use(express.json({ limit: '2mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
@@ -714,7 +735,7 @@ async function startServer() {
     }
   });
 
-  // Dispatch Task to OpenCode Agent / Provider
+  // Dispatch Task to OpenCode Agent / Provider (with idempotency, timeout & cancellation)
   app.post('/api/opencode/dispatch', async (req: Request, res: Response) => {
     const {
       issueKey,
@@ -722,6 +743,9 @@ async function startServer() {
       description,
       subtasks = [],
       workspacePath = '',
+      gitBranch = '',
+      timeoutMs,
+      idempotencyKey = '',
       providerMode = 'builtin_gemini',
       serverUrl = 'http://localhost:4096',
       providerId = 'opencode',
@@ -732,25 +756,30 @@ async function startServer() {
       description?: string;
       subtasks?: Array<{ title: string; done: boolean }>;
       workspacePath?: string;
+      gitBranch?: string;
+      timeoutMs?: number;
+      idempotencyKey?: string;
       providerMode?: string;
       serverUrl?: string;
       providerId?: string;
       modelId?: string;
     };
 
-    if (!title) {
+    if (!title || typeof title !== 'string' || !title.trim()) {
       res.status(400).json({ error: 'Не передана задача для отправки в OpenCode.' });
       return;
     }
 
+    const effectiveTimeoutMs = clampOpenCodeTimeout(timeoutMs, 25000);
     const checklist =
-      subtasks.length > 0
+      Array.isArray(subtasks) && subtasks.length > 0
         ? subtasks.map((s) => `- [${s.done ? 'x' : ' '}] ${s.title}`).join('\n')
         : '- Подзадачи не заданы';
 
     const agentPrompt = [
-      `Выполни инженерный разбор и подготовь план реализации задачи ${issueKey || 'TASK'}: ${title}`,
+      `Выполни инженерный разбор и подготовь план реализации задачи ${issueKey || 'TASK'}: ${title.trim()}`,
       workspacePath ? `Рабочая директория репозитория: ${workspacePath}` : '',
+      gitBranch ? `Целевая ветка Git: ${gitBranch}` : '',
       `Описание:\n${description || 'Без дополнительного описания'}`,
       `Чек-лист:\n${checklist}`,
       `Сформируй: 1) Архитектурный план изменений по файлам, 2) Ключевые фрагменты кода/команды OpenCode CLI, 3) Критерии проверки.`,
@@ -758,32 +787,76 @@ async function startServer() {
       .filter(Boolean)
       .join('\n\n');
 
-    try {
-      if (providerMode === 'local_server' || providerMode === 'zen_gateway') {
-        const ocResult = await callOpenCodeText(providerMode, serverUrl, providerId, modelId, agentPrompt);
-        res.json({
-          externalSessionId: ocResult.sessionId,
-          output: ocResult.text,
-          status: 'completed',
-          providerLabel: `${providerId}/${modelId}`,
-        });
-        return;
+    const reqAbortController = new AbortController();
+    const onClientClose = () => {
+      if (!res.writableEnded) {
+        reqAbortController.abort(createOpenCodeCancelledError());
       }
+    };
+    res.on('close', onClientClose);
 
-      const { text, modelLabel } = await generateWithRetry({
-        contents: agentPrompt,
-      });
+    try {
+      const { value, deduplicated } = await dispatchRegistry.run(
+        idempotencyKey || undefined,
+        async (signal) => {
+          if (providerMode === 'local_server' || providerMode === 'zen_gateway') {
+            const ocResult = await callOpenCodeText(
+              providerMode,
+              serverUrl,
+              providerId,
+              modelId,
+              agentPrompt,
+              { timeoutMs: effectiveTimeoutMs, signal },
+            );
+            return {
+              externalSessionId: ocResult.sessionId,
+              output: ocResult.text,
+              status: 'completed' as const,
+              providerLabel: `${providerId}/${modelId}`,
+            };
+          }
+
+          const { text, modelLabel } = await generateWithRetry({
+            contents: agentPrompt,
+            timeoutMs: effectiveTimeoutMs,
+            signal,
+          });
+
+          return {
+            externalSessionId: `local-ai-${Date.now()}`,
+            output: text || 'План реализации сформирован.',
+            status: 'completed' as const,
+            providerLabel: modelLabel,
+          };
+        },
+        reqAbortController.signal,
+      );
 
       res.json({
-        externalSessionId: `local-ai-${Date.now()}`,
-        output: text || 'План реализации сформирован.',
-        status: 'completed',
-        providerLabel: modelLabel,
+        ...value,
+        deduplicated,
+        idempotencyKey: idempotencyKey || undefined,
       });
     } catch (err) {
       const formatted = formatAiHttpError(err, 'Ошибка выполнения OpenCode-сессии.');
-      res.status(formatted.status).json({ error: formatted.message });
+      res.status(formatted.status).json({
+        error: formatted.message,
+        cancelled: Boolean(formatted.cancelled),
+      });
+    } finally {
+      res.off('close', onClientClose);
     }
+  });
+
+  // Cancel an active in-flight OpenCode dispatch by idempotencyKey
+  app.post('/api/opencode/cancel', (req: Request, res: Response) => {
+    const { idempotencyKey } = req.body as { idempotencyKey?: string };
+    if (!idempotencyKey || typeof idempotencyKey !== 'string' || !idempotencyKey.trim()) {
+      res.status(400).json({ error: 'Не указан idempotencyKey для отмены.' });
+      return;
+    }
+    const cancelled = dispatchRegistry.cancel(idempotencyKey);
+    res.json({ ok: true, cancelled });
   });
 
   // List live sessions from local OpenCode server
@@ -856,6 +929,8 @@ async function startServer() {
       title = '',
       previousOutput = '',
       instruction = '',
+      gitBranch = '',
+      timeoutMs,
       providerMode = 'builtin_gemini',
       serverUrl = 'http://localhost:4096',
       providerId = 'opencode',
@@ -866,6 +941,8 @@ async function startServer() {
       title?: string;
       previousOutput?: string;
       instruction?: string;
+      gitBranch?: string;
+      timeoutMs?: number;
       providerMode?: string;
       serverUrl?: string;
       providerId?: string;
@@ -877,13 +954,21 @@ async function startServer() {
       return;
     }
 
+    const effectiveTimeoutMs = clampOpenCodeTimeout(timeoutMs, 25000);
+    const reqAbortController = new AbortController();
+    const onClientClose = () => {
+      if (!res.writableEnded) {
+        reqAbortController.abort(createOpenCodeCancelledError());
+      }
+    };
+    res.on('close', onClientClose);
+
     try {
       if (providerMode === 'local_server' && externalSessionId && !externalSessionId.startsWith('local-ai-')) {
         const parsed = validateSafeOpenCodeUrl(serverUrl);
         const cleanBase = parsed.toString().replace(/\/+$/, '');
         const headers = buildOpenCodeHeaders();
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 25000);
+        const scope = createScopedAbortSignal(effectiveTimeoutMs, reqAbortController.signal);
         try {
           const msgRes = await fetch(
             `${cleanBase}/session/${encodeURIComponent(externalSessionId)}/message`,
@@ -894,7 +979,7 @@ async function startServer() {
                 model: { providerID: providerId, modelID: modelId },
                 parts: [{ type: 'text', text: instruction.trim() }],
               }),
-              signal: controller.signal,
+              signal: scope.signal,
             },
           );
           if (!msgRes.ok) {
@@ -916,13 +1001,22 @@ async function startServer() {
             providerLabel: `${providerId}/${modelId}`,
           });
           return;
+        } catch (err) {
+          if (scope.wasTimedOut()) {
+            throw new Error('Таймаут ожидания ответа OpenCode.');
+          }
+          if (reqAbortController.signal.aborted) {
+            throw createOpenCodeCancelledError();
+          }
+          throw err;
         } finally {
-          clearTimeout(timer);
+          scope.cleanup();
         }
       }
 
       const followUpPrompt = [
         `Задача ${issueKey}: ${title}`,
+        gitBranch ? `Ветка Git: ${gitBranch}` : '',
         previousOutput ? `Предыдущий вывод агента:\n${previousOutput.slice(0, 1800)}` : '',
         `Новая инструкция пользователя:\n${instruction.trim()}`,
         `Дай конкретный, структурированный инженерный ответ на русском языке.`,
@@ -931,7 +1025,14 @@ async function startServer() {
         .join('\n\n');
 
       if (providerMode === 'zen_gateway' || providerMode === 'local_server') {
-        const ocResult = await callOpenCodeText(providerMode, serverUrl, providerId, modelId, followUpPrompt);
+        const ocResult = await callOpenCodeText(
+          providerMode,
+          serverUrl,
+          providerId,
+          modelId,
+          followUpPrompt,
+          { timeoutMs: effectiveTimeoutMs, signal: reqAbortController.signal },
+        );
         res.json({
           externalSessionId: ocResult.sessionId,
           output: ocResult.text,
@@ -943,6 +1044,8 @@ async function startServer() {
 
       const { text, modelLabel } = await generateWithRetry({
         contents: followUpPrompt,
+        timeoutMs: effectiveTimeoutMs,
+        signal: reqAbortController.signal,
       });
       res.json({
         externalSessionId: externalSessionId || `local-ai-${Date.now()}`,
@@ -952,7 +1055,12 @@ async function startServer() {
       });
     } catch (err) {
       const formatted = formatAiHttpError(err, 'Ошибка отправки follow-up в OpenCode.');
-      res.status(formatted.status).json({ error: formatted.message });
+      res.status(formatted.status).json({
+        error: formatted.message,
+        cancelled: Boolean(formatted.cancelled),
+      });
+    } finally {
+      res.off('close', onClientClose);
     }
   });
 
@@ -1059,31 +1167,351 @@ async function startServer() {
     }
   });
 
-  if (!isProduction) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distPath = process.env.KODADESK_DIST_DIR
-      ? path.resolve(process.env.KODADESK_DIST_DIR)
-      : path.resolve(__dirname, 'dist');
-    if (fs.existsSync(distPath)) {
-      app.use(express.static(distPath));
-      app.get('/{*splat}', (_req: Request, res: Response) => {
-        res.sendFile(path.join(distPath, 'index.html'));
+  // Pipeline Mode 1: Generate product/engineering ideas + initial tasks (KOD-6)
+  app.post('/api/ai/pipeline/ideas', async (req: Request, res: Response) => {
+    const {
+      topic,
+      constraints = '',
+      projectName = 'Проект',
+      existingTitles = [],
+      providerMode = 'builtin_gemini',
+      serverUrl = 'http://localhost:4096',
+      providerId = 'opencode',
+      modelId = 'gemini-4-hydrogen',
+    } = req.body as {
+      topic?: string;
+      constraints?: string;
+      projectName?: string;
+      existingTitles?: string[];
+      providerMode?: string;
+      serverUrl?: string;
+      providerId?: string;
+      modelId?: string;
+    };
+
+    if (!topic || !topic.trim()) {
+      res.status(400).json({ error: 'Опишите проблему, гипотезу или цель для генерации идей.' });
+      return;
+    }
+
+    const promptText = [
+      `Ты — продуктовый архитектор и Tech Lead проекта "${projectName}".`,
+      `Задача (Режим 1: Генерация идей и первичных задач): предложи ровно 3 разноплановые идеи по теме: """${topic.trim()}"""`,
+      constraints.trim() ? `Ограничения и контекст: ${constraints.trim()}` : '',
+      existingTitles.length > 0
+        ? `Уже существующие задачи (учитывай контекст и не дублируй): ${existingTitles.slice(0, 12).join('; ')}`
+        : '',
+      `Для каждой идеи сформируй краткое название (title), суть проблемы (problem, 1-2 предложения), ценность (valueProposition, 1 предложение) и первичную задачу (taskDraft) на русском языке.`,
+      `В taskDraft укажи type ("feature" | "bug" | "chore" | "research"), priority ("low" | "medium" | "high" | "critical"), storyPoints (1,2,3,5,8), tags (до 3) и subtasks (2-3 коротких шага).`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    try {
+      if (providerMode === 'local_server' || providerMode === 'zen_gateway') {
+        const jsonPrompt = `${promptText}\n\nВерни строго валидный JSON:\n{"ideas":[{"id":"idea_1","title":"...","problem":"...","valueProposition":"...","taskDraft":{"title":"...","description":"...","type":"feature","priority":"high","storyPoints":3,"tags":["ux"],"subtasks":["Шаг 1","Шаг 2"]}}]}`;
+        const ocResult = await callOpenCodeText(providerMode, serverUrl, providerId, modelId, jsonPrompt);
+        const parsed = JSON.parse(extractJsonObject(ocResult.text)) as { ideas?: unknown[] };
+        res.json({
+          ideas: Array.isArray(parsed.ideas) ? parsed.ideas : [],
+          providerUsed: `OpenCode (${providerId}/${modelId})`,
+        });
+        return;
+      }
+
+      const { text, modelLabel } = await generateWithRetry({
+        contents: promptText,
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              ideas: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    id: { type: Type.STRING },
+                    title: { type: Type.STRING },
+                    problem: { type: Type.STRING },
+                    valueProposition: { type: Type.STRING },
+                    taskDraft: {
+                      type: Type.OBJECT,
+                      properties: {
+                        title: { type: Type.STRING },
+                        description: { type: Type.STRING },
+                        type: { type: Type.STRING, enum: ['feature', 'bug', 'chore', 'research'] },
+                        priority: { type: Type.STRING, enum: ['low', 'medium', 'high', 'critical'] },
+                        storyPoints: { type: Type.INTEGER },
+                        tags: { type: Type.ARRAY, items: { type: Type.STRING } },
+                        subtasks: { type: Type.ARRAY, items: { type: Type.STRING } },
+                      },
+                      required: ['title', 'description', 'type', 'priority', 'storyPoints', 'tags', 'subtasks'],
+                    },
+                  },
+                  required: ['id', 'title', 'problem', 'valueProposition', 'taskDraft'],
+                },
+              },
+            },
+            required: ['ideas'],
+          },
+        },
       });
+
+      const parsed = JSON.parse((text || '{"ideas":[]}').trim()) as { ideas?: unknown[] };
+      res.json({
+        ideas: Array.isArray(parsed.ideas) ? parsed.ideas : [],
+        providerUsed: modelLabel,
+      });
+    } catch (err) {
+      const formatted = formatAiHttpError(err, 'Ошибка генерации идей и задач.');
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // Pipeline Mode 2: Generate 3 competing solution variants for comparison (KOD-7)
+  app.post('/api/ai/pipeline/solutions', async (req: Request, res: Response) => {
+    const {
+      topic,
+      ideaTitle = '',
+      problemStatement = '',
+      projectName = 'Проект',
+      providerMode = 'builtin_gemini',
+      serverUrl = 'http://localhost:4096',
+      providerId = 'opencode',
+      modelId = 'gemini-4-hydrogen',
+    } = req.body as {
+      topic?: string;
+      ideaTitle?: string;
+      problemStatement?: string;
+      projectName?: string;
+      providerMode?: string;
+      serverUrl?: string;
+      providerId?: string;
+      modelId?: string;
+    };
+
+    const effectiveTopic = (ideaTitle || topic || '').trim();
+    if (!effectiveTopic) {
+      res.status(400).json({ error: 'Укажите идею или задачу для проектирования вариантов решения.' });
+      return;
+    }
+
+    const promptText = [
+      `Ты — Principal Software Architect проекта "${projectName}".`,
+      `Задача (Режим 2: Создание решений и сравнение вариантов) для: """${effectiveTopic}"""`,
+      problemStatement.trim() ? `Детали проблемы/задачи: ${problemStatement.trim()}` : '',
+      `Сравни 3 альтернативных подхода реализации на русском языке:`,
+      `1) Быстрый MVP (минимум изменений), 2) Сбалансированный продакшн-вариант, 3) Масштабируемая архитектура на вырост.`,
+      `Для каждого варианта укажи: id, label (краткий заголовок), approach (суть решения), architectureSteps (3-4 конкретных шага по коду/данным), pros (2-3 плюса), cons (2-3 минуса/компромисса), effortLabel (например "3 SP · 1-2 дня"), riskLevel ("low" | "medium" | "high") и testChecklist (3-4 конкретных сценария проверки/тестирования).`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    try {
+      if (providerMode === 'local_server' || providerMode === 'zen_gateway') {
+        const jsonPrompt = `${promptText}\n\nВерни строго валидный JSON:\n{"variants":[{"id":"var_mvp","label":"Вариант А · Быстрый MVP","approach":"...","architectureSteps":["Шаг 1"],"pros":["Плюс 1"],"cons":["Минус 1"],"effortLabel":"3 SP · 1 день","riskLevel":"low","testChecklist":["Тест 1"]}]}`;
+        const ocResult = await callOpenCodeText(providerMode, serverUrl, providerId, modelId, jsonPrompt);
+        const parsed = JSON.parse(extractJsonObject(ocResult.text)) as { variants?: unknown[] };
+        res.json({
+          variants: Array.isArray(parsed.variants) ? parsed.variants : [],
+          providerUsed: `OpenCode (${providerId}/${modelId})`,
+        });
+        return;
+      }
+
+      const { text, modelLabel } = await generateWithRetry({
+        contents: promptText,
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              variants: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    id: { type: Type.STRING },
+                    label: { type: Type.STRING },
+                    approach: { type: Type.STRING },
+                    architectureSteps: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    pros: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    cons: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    effortLabel: { type: Type.STRING },
+                    riskLevel: { type: Type.STRING, enum: ['low', 'medium', 'high'] },
+                    testChecklist: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  },
+                  required: [
+                    'id',
+                    'label',
+                    'approach',
+                    'architectureSteps',
+                    'pros',
+                    'cons',
+                    'effortLabel',
+                    'riskLevel',
+                    'testChecklist',
+                  ],
+                },
+              },
+            },
+            required: ['variants'],
+          },
+        },
+      });
+
+      const parsed = JSON.parse((text || '{"variants":[]}').trim()) as { variants?: unknown[] };
+      res.json({
+        variants: Array.isArray(parsed.variants) ? parsed.variants : [],
+        providerUsed: modelLabel,
+      });
+    } catch (err) {
+      const formatted = formatAiHttpError(err, 'Ошибка генерации вариантов решения.');
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // Pipeline Mode 3: Analyze testing results, usefulness rating & user feedback (KOD-8)
+  app.post('/api/ai/pipeline/feedback', async (req: Request, res: Response) => {
+    const {
+      topic = '',
+      variantLabel = '',
+      variantApproach = '',
+      testChecklist = [],
+      usefulnessRating = 0,
+      verdict = 'pending',
+      feedbackNotes = '',
+      providerMode = 'builtin_gemini',
+      serverUrl = 'http://localhost:4096',
+      providerId = 'opencode',
+      modelId = 'gemini-4-hydrogen',
+    } = req.body as {
+      topic?: string;
+      variantLabel?: string;
+      variantApproach?: string;
+      testChecklist?: Array<{ title: string; passed: boolean }>;
+      usefulnessRating?: number;
+      verdict?: string;
+      feedbackNotes?: string;
+      providerMode?: string;
+      serverUrl?: string;
+      providerId?: string;
+      modelId?: string;
+    };
+
+    const checklistSummary =
+      testChecklist.length > 0
+        ? testChecklist.map((c) => `- [${c.passed ? 'PASS' : 'FAIL/TODO'}] ${c.title}`).join('\n')
+        : '- Проверки не заданы';
+
+    const promptText = [
+      `Ты — QA Lead и Product Engineer. Проанализируй результаты тестирования и обратной связи (Режим 3).`,
+      `Тема/Задача: ${topic || 'Без названия'}`,
+      variantLabel ? `Выбранное решение: ${variantLabel} — ${variantApproach}` : '',
+      `Оценка полезности: ${usefulnessRating}/5, Итоговый статус: ${verdict}`,
+      `Чек-лист проверок:\n${checklistSummary}`,
+      `Комментарии и фидбек пользователя:\n${feedbackNotes || 'Без дополнительных комментариев'}`,
+      `Сформируй на русском языке: 1) refinementPlan — чёткое заключение по итогам теста и конкретный план улучшений/доработок (или подтверждение готовности к релизу), 2) followUpTasks — от 0 до 3 конкретных задач на доработку (если есть непройденные проверки или замечания).`,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    try {
+      if (providerMode === 'local_server' || providerMode === 'zen_gateway') {
+        const jsonPrompt = `${promptText}\n\nВерни строго валидный JSON:\n{"refinementPlan":"...","followUpTasks":[{"title":"...","description":"...","type":"bug","priority":"high","storyPoints":2,"tags":["qa"],"subtasks":["Шаг 1"]}]}`;
+        const ocResult = await callOpenCodeText(providerMode, serverUrl, providerId, modelId, jsonPrompt);
+        const parsed = JSON.parse(extractJsonObject(ocResult.text)) as {
+          refinementPlan?: string;
+          followUpTasks?: unknown[];
+        };
+        res.json({
+          refinementPlan: parsed.refinementPlan || 'Анализ обратной связи завершён.',
+          followUpTasks: Array.isArray(parsed.followUpTasks) ? parsed.followUpTasks : [],
+          providerUsed: `OpenCode (${providerId}/${modelId})`,
+        });
+        return;
+      }
+
+      const { text, modelLabel } = await generateWithRetry({
+        contents: promptText,
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              refinementPlan: { type: Type.STRING },
+              followUpTasks: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    title: { type: Type.STRING },
+                    description: { type: Type.STRING },
+                    type: { type: Type.STRING, enum: ['feature', 'bug', 'chore', 'research'] },
+                    priority: { type: Type.STRING, enum: ['low', 'medium', 'high', 'critical'] },
+                    storyPoints: { type: Type.INTEGER },
+                    tags: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    subtasks: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  },
+                  required: ['title', 'description', 'type', 'priority', 'storyPoints', 'tags', 'subtasks'],
+                },
+              },
+            },
+            required: ['refinementPlan', 'followUpTasks'],
+          },
+        },
+      });
+
+      const parsed = JSON.parse((text || '{}').trim()) as {
+        refinementPlan?: string;
+        followUpTasks?: unknown[];
+      };
+      res.json({
+        refinementPlan: parsed.refinementPlan || 'Анализ обратной связи завершён.',
+        followUpTasks: Array.isArray(parsed.followUpTasks) ? parsed.followUpTasks : [],
+        providerUsed: modelLabel,
+      });
+    } catch (err) {
+      const formatted = formatAiHttpError(err, 'Ошибка анализа обратной связи.');
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  if (options?.withFrontend) {
+    if (!isProduction) {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distPath = process.env.KODADESK_DIST_DIR
+        ? path.resolve(process.env.KODADESK_DIST_DIR)
+        : path.resolve(__dirname, 'dist');
+      if (fs.existsSync(distPath)) {
+        app.use(express.static(distPath));
+        app.get('/{*splat}', (_req: Request, res: Response) => {
+          res.sendFile(path.join(distPath, 'index.html'));
+        });
+      }
     }
   }
 
-  app.listen(PORT, HOST, () => {
+  return app;
+}
+
+export async function startServer() {
+  const app = await createApp({ withFrontend: true });
+  return app.listen(PORT, HOST, () => {
     console.log(`KodaDesk server running on http://${HOST}:${PORT}`);
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+if (process.env.KODADESK_NO_LISTEN !== '1') {
+  startServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}

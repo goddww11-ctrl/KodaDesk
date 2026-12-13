@@ -17,6 +17,12 @@ import { db, handleFirestoreError, OperationType, type User } from '../firebase'
 import type {
   OpenCodeConfig,
   OpenCodeSessionRecord,
+  PipelineFeedbackVerdict,
+  PipelineIdeaItem,
+  PipelineMode,
+  PipelineRunRecord,
+  PipelineSolutionVariant,
+  PipelineTestCheckItem,
   ProgressReport,
   Project,
   SubtaskItem,
@@ -99,12 +105,19 @@ export async function saveOpenCodeConfig(
   const ref = doc(db, 'users', uid, 'settings', 'opencode');
   try {
     const existing = await getDoc(ref);
+    const rawTimeout = Number(config.timeoutMs);
+    const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0
+      ? Math.min(120000, Math.max(5000, Math.round(rawTimeout)))
+      : 25000;
+
     const payload = {
       mode: config.mode,
       serverUrl: config.serverUrl.trim().slice(0, 300),
       providerId: (config.providerId || 'google').trim().slice(0, 80),
       modelId: (config.modelId || 'gemini-4-hydrogen').trim().slice(0, 120),
       workspacePath: config.workspacePath.trim().slice(0, 300),
+      gitBranch: (config.gitBranch || '').trim().slice(0, 120),
+      timeoutMs,
       autoSyncProgress: Boolean(config.autoSyncProgress),
     };
 
@@ -542,7 +555,7 @@ export async function recordOpenCodeDispatchResult(
     modelId: string;
     prompt: string;
     output: string;
-    status: 'completed' | 'failed';
+    status: 'completed' | 'failed' | 'cancelled';
   },
   options?: {
     targetStatus?: TaskStatus;
@@ -560,9 +573,9 @@ export async function recordOpenCodeDispatchResult(
       taskId: task.id,
       taskKey: task.issueKey,
       externalSessionId: payload.externalSessionId.slice(0, 128),
-      providerId: payload.providerId.slice(0, 80),
-      modelId: payload.modelId.slice(0, 120),
-      prompt: payload.prompt.slice(0, 4000),
+      providerId: (payload.providerId || 'google').slice(0, 80),
+      modelId: (payload.modelId || 'gemini-4-hydrogen').slice(0, 120),
+      prompt: (payload.prompt || task.title || 'OpenCode').slice(0, 4000),
       output: payload.output.slice(0, 8000),
       status: payload.status,
       createdAt: serverTimestamp(),
@@ -685,3 +698,129 @@ export async function seedStarterWorkspace(uid: string, userName: string): Promi
 
   return project;
 }
+
+export function subscribePipelineRuns(
+  uid: string,
+  projectId: string,
+  onData: (runs: PipelineRunRecord[]) => void,
+): Unsubscribe {
+  const path = `projects/${projectId}/pipelineRuns`;
+  const q = query(
+    collection(db, 'projects', projectId, 'pipelineRuns'),
+    where('ownerId', '==', uid),
+    limit(20),
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const runs = snap.docs
+        .map((d) => {
+          const raw = d.data() as Record<string, unknown>;
+          let ideas: PipelineIdeaItem[] = [];
+          let variants: PipelineSolutionVariant[] = [];
+          let testChecklist: PipelineTestCheckItem[] = [];
+          try {
+            const parsed = JSON.parse(String(raw.payloadJson || '{}')) as {
+              ideas?: PipelineIdeaItem[];
+              variants?: PipelineSolutionVariant[];
+              testChecklist?: PipelineTestCheckItem[];
+            };
+            ideas = Array.isArray(parsed.ideas) ? parsed.ideas : [];
+            variants = Array.isArray(parsed.variants) ? parsed.variants : [];
+            testChecklist = Array.isArray(parsed.testChecklist) ? parsed.testChecklist : [];
+          } catch {
+            // fallback to empty arrays
+          }
+          return {
+            id: d.id,
+            projectId: String(raw.projectId || projectId),
+            ownerId: String(raw.ownerId || uid),
+            topic: String(raw.topic || 'Сессия пайплайна'),
+            linkedTaskId: String(raw.linkedTaskId || ''),
+            linkedTaskKey: String(raw.linkedTaskKey || ''),
+            activeMode: (raw.activeMode as PipelineMode) || 'ideas',
+            selectedIdeaId: String(raw.selectedIdeaId || ''),
+            selectedVariantId: String(raw.selectedVariantId || ''),
+            usefulnessRating: Number(raw.usefulnessRating) || 0,
+            verdict: (raw.verdict as PipelineFeedbackVerdict) || 'pending',
+            feedbackNotes: String(raw.feedbackNotes || ''),
+            aiRefinementPlan: String(raw.aiRefinementPlan || ''),
+            providerUsed: String(raw.providerUsed || ''),
+            ideas,
+            variants,
+            testChecklist,
+            createdAt: raw.createdAt,
+            updatedAt: raw.updatedAt,
+          } satisfies PipelineRunRecord;
+        })
+        .sort((a, b) => toMillis(b.updatedAt) - toMillis(a.updatedAt));
+      onData(runs);
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, path);
+    },
+  );
+}
+
+export async function savePipelineRun(
+  uid: string,
+  projectId: string,
+  run: Omit<PipelineRunRecord, 'projectId' | 'ownerId' | 'createdAt' | 'updatedAt' | 'id'> & {
+    id?: string;
+  },
+): Promise<string> {
+  const runId = (run.id && run.id.replace(/[^a-zA-Z0-9_\-]/g, '')) || cleanId('pipe');
+  const path = `projects/${projectId}/pipelineRuns/${runId}`;
+  const ref = doc(db, 'projects', projectId, 'pipelineRuns', runId);
+  const payloadJson = JSON.stringify({
+    ideas: run.ideas || [],
+    variants: run.variants || [],
+    testChecklist: run.testChecklist || [],
+  }).slice(0, 24000);
+
+  const fields = {
+    topic: (run.topic || 'Сессия AI-пайплайна').trim().slice(0, 240) || 'Сессия AI-пайплайна',
+    linkedTaskId: (run.linkedTaskId || '').slice(0, 128),
+    linkedTaskKey: (run.linkedTaskKey || '').slice(0, 20),
+    activeMode: run.activeMode,
+    selectedIdeaId: (run.selectedIdeaId || '').slice(0, 80),
+    selectedVariantId: (run.selectedVariantId || '').slice(0, 80),
+    usefulnessRating: Math.min(5, Math.max(0, Math.round(run.usefulnessRating || 0))),
+    verdict: run.verdict || 'pending',
+    feedbackNotes: (run.feedbackNotes || '').trim().slice(0, 2000),
+    aiRefinementPlan: (run.aiRefinementPlan || '').trim().slice(0, 4000),
+    providerUsed: (run.providerUsed || '').trim().slice(0, 80),
+    payloadJson,
+  };
+
+  try {
+    const existing = await getDoc(ref);
+    if (!existing.exists()) {
+      await setDoc(ref, {
+        projectId,
+        ownerId: uid,
+        ...fields,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, {
+        ...fields,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return runId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deletePipelineRun(projectId: string, runId: string): Promise<void> {
+  const path = `projects/${projectId}/pipelineRuns/${runId}`;
+  try {
+    await deleteDoc(doc(db, 'projects', projectId, 'pipelineRuns', runId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+

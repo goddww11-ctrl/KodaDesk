@@ -5,8 +5,11 @@ import {
   CheckCircle2,
   CircleDot,
   Cpu,
+  Loader2,
   Plus,
+  RotateCcw,
   Terminal,
+  X,
 } from 'lucide-react';
 import type { TaskItem, TaskStatus } from '../types';
 import {
@@ -18,18 +21,22 @@ import {
 
 interface KanbanBoardProps {
   tasks: TaskItem[];
+  dispatchingTaskId?: string | null;
   onSelectTask: (task: TaskItem) => void;
   onMoveTask: (task: TaskItem, newStatus: TaskStatus) => Promise<void>;
   onOpenNewTask: (defaultStatus: TaskStatus) => void;
   onDispatchOpenCode: (task: TaskItem) => void;
+  onCancelOpenCode?: (taskId: string) => void;
 }
 
 export const KanbanBoard: React.FC<KanbanBoardProps> = ({
   tasks,
+  dispatchingTaskId,
   onSelectTask,
   onMoveTask,
   onOpenNewTask,
   onDispatchOpenCode,
+  onCancelOpenCode,
 }) => {
   const [draggedTaskId, setDraggedTaskId] = useState<string | null>(null);
   const [dragOverColumn, setDragOverColumn] = useState<TaskStatus | null>(null);
@@ -198,7 +205,39 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
                           <span className="text-slate-500 dark:text-slate-400 truncate">
                             {task.assigneeName}
                           </span>
-                          {task.opencodeStatus !== 'none' ? (
+                          {dispatchingTaskId === task.id ? (
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="inline-flex items-center gap-1 font-mono text-blue-600 dark:text-blue-400">
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                                Выполняется
+                              </span>
+                              {onCancelOpenCode && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onCancelOpenCode(task.id);
+                                  }}
+                                  className="inline-flex items-center gap-0.5 text-red-600 dark:text-red-400 hover:underline whitespace-nowrap"
+                                >
+                                  <X className="w-3 h-3" />
+                                  Отменить
+                                </button>
+                              )}
+                            </div>
+                          ) : task.opencodeStatus === 'failed' || task.opencodeStatus === 'cancelled' ? (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onDispatchOpenCode(task);
+                              }}
+                              className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 hover:underline shrink-0 whitespace-nowrap"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              {task.opencodeStatus === 'cancelled' ? 'Отменено · Повтор' : 'Ошибка · Повтор'}
+                            </button>
+                          ) : task.opencodeStatus !== 'none' ? (
                             <span className="inline-flex items-center gap-1 font-mono text-emerald-600 dark:text-emerald-400 shrink-0">
                               <Cpu className="w-3 h-3" />
                               OpenCode · {task.opencodeStatus === 'completed' ? 'готов' : task.opencodeStatus}

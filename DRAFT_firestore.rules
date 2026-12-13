@@ -61,13 +61,15 @@ service cloud.firestore {
 
     function isValidOpenCodeConfig(data) {
       return data.keys().hasAll(['ownerId', 'mode', 'serverUrl', 'providerId', 'modelId', 'workspacePath', 'autoSyncProgress', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['ownerId', 'mode', 'serverUrl', 'providerId', 'modelId', 'workspacePath', 'autoSyncProgress', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'mode', 'serverUrl', 'providerId', 'modelId', 'workspacePath', 'gitBranch', 'timeoutMs', 'autoSyncProgress', 'createdAt', 'updatedAt']) &&
         data.ownerId is string && data.ownerId == request.auth.uid && data.ownerId.size() <= 128 &&
         data.mode in ['builtin_gemini', 'local_server', 'zen_gateway'] &&
         data.serverUrl is string && data.serverUrl.size() <= 300 &&
         data.providerId is string && data.providerId.size() >= 1 && data.providerId.size() <= 80 &&
         data.modelId is string && data.modelId.size() >= 1 && data.modelId.size() <= 120 &&
         data.workspacePath is string && data.workspacePath.size() <= 300 &&
+        (!('gitBranch' in data) || (data.gitBranch is string && data.gitBranch.size() <= 120)) &&
+        (!('timeoutMs' in data) || (data.timeoutMs is int && data.timeoutMs >= 5000 && data.timeoutMs <= 120000)) &&
         data.autoSyncProgress is bool &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -117,7 +119,7 @@ service cloud.firestore {
         isValidStringList(data.tags, 10, 40) &&
         data.aiGenerated is bool &&
         data.opencodeSessionId is string && data.opencodeSessionId.size() <= 128 &&
-        data.opencodeStatus in ['none', 'queued', 'running', 'completed', 'failed'] &&
+        data.opencodeStatus in ['none', 'queued', 'running', 'completed', 'failed', 'cancelled'] &&
         data.opencodeSummary is string && data.opencodeSummary.size() <= 2000 &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -166,7 +168,38 @@ service cloud.firestore {
         data.modelId is string && data.modelId.size() >= 1 && data.modelId.size() <= 120 &&
         data.prompt is string && data.prompt.size() >= 1 && data.prompt.size() <= 4000 &&
         data.output is string && data.output.size() <= 8000 &&
-        data.status in ['queued', 'running', 'completed', 'failed'] &&
+        data.status in ['queued', 'running', 'completed', 'failed', 'cancelled'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPipelineRun(data, projectId) {
+      return data.keys().hasAll([
+          'projectId', 'ownerId', 'topic', 'linkedTaskId', 'linkedTaskKey',
+          'activeMode', 'selectedIdeaId', 'selectedVariantId', 'usefulnessRating',
+          'verdict', 'feedbackNotes', 'aiRefinementPlan', 'providerUsed', 'payloadJson',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'projectId', 'ownerId', 'topic', 'linkedTaskId', 'linkedTaskKey',
+          'activeMode', 'selectedIdeaId', 'selectedVariantId', 'usefulnessRating',
+          'verdict', 'feedbackNotes', 'aiRefinementPlan', 'providerUsed', 'payloadJson',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.projectId is string && data.projectId == projectId && data.projectId.size() <= 128 &&
+        data.ownerId is string && data.ownerId == request.auth.uid && data.ownerId.size() <= 128 &&
+        data.topic is string && data.topic.size() >= 1 && data.topic.size() <= 240 &&
+        data.linkedTaskId is string && data.linkedTaskId.size() <= 128 &&
+        data.linkedTaskKey is string && data.linkedTaskKey.size() <= 20 &&
+        data.activeMode in ['ideas', 'solutions', 'feedback'] &&
+        data.selectedIdeaId is string && data.selectedIdeaId.size() <= 80 &&
+        data.selectedVariantId is string && data.selectedVariantId.size() <= 80 &&
+        data.usefulnessRating is int && data.usefulnessRating >= 0 && data.usefulnessRating <= 5 &&
+        data.verdict in ['pending', 'approved', 'needs_revision', 'blocked'] &&
+        data.feedbackNotes is string && data.feedbackNotes.size() <= 2000 &&
+        data.aiRefinementPlan is string && data.aiRefinementPlan.size() <= 4000 &&
+        data.providerUsed is string && data.providerUsed.size() <= 80 &&
+        data.payloadJson is string && data.payloadJson.size() <= 24000 &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -200,7 +233,7 @@ service cloud.firestore {
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
           incoming().diff(existing()).affectedKeys().hasOnly([
-            'mode', 'serverUrl', 'providerId', 'modelId', 'workspacePath', 'autoSyncProgress', 'updatedAt'
+            'mode', 'serverUrl', 'providerId', 'modelId', 'workspacePath', 'gitBranch', 'timeoutMs', 'autoSyncProgress', 'updatedAt'
           ]);
         allow delete: if isSignedIn() && isValidId(userId) && isValidId(settingId) && request.auth.uid == userId;
       }
@@ -285,6 +318,7 @@ service cloud.firestore {
           isValidOpenCodeSession(incoming(), projectId) &&
           existing().status != 'completed' &&
           existing().status != 'failed' &&
+          existing().status != 'cancelled' &&
           incoming().ownerId == existing().ownerId &&
           incoming().projectId == existing().projectId &&
           incoming().createdAt == existing().createdAt &&
@@ -292,6 +326,31 @@ service cloud.firestore {
           isProjectOwner(projectId) &&
           incoming().diff(existing()).affectedKeys().hasOnly(['externalSessionId', 'output', 'status', 'updatedAt']);
         allow delete: if isSignedIn() && isValidId(projectId) && isValidId(sessionId) && isProjectOwner(projectId);
+      }
+
+      // 3-Mode AI Pipeline Runs Subcollection
+      match /pipelineRuns/{runId} {
+        allow get: if isSignedIn() && isValidId(projectId) && isValidId(runId) && isProjectOwner(projectId);
+        allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+        allow create: if isSignedIn() && isValidId(projectId) && isValidId(runId) &&
+          isValidPipelineRun(incoming(), projectId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isProjectOwner(projectId);
+        allow update: if isSignedIn() && isValidId(projectId) && isValidId(runId) &&
+          isValidPipelineRun(incoming(), projectId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().projectId == existing().projectId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          isProjectOwner(projectId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'topic', 'linkedTaskId', 'linkedTaskKey', 'activeMode',
+            'selectedIdeaId', 'selectedVariantId', 'usefulnessRating',
+            'verdict', 'feedbackNotes', 'aiRefinementPlan', 'providerUsed',
+            'payloadJson', 'updatedAt'
+          ]);
+        allow delete: if isSignedIn() && isValidId(projectId) && isValidId(runId) && isProjectOwner(projectId);
       }
     }
   }

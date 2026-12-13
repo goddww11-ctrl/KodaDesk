@@ -1,10 +1,11 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Bot,
   Cpu,
   FolderPlus,
   Kanban,
+  Layers,
   ListTodo,
   LogOut,
   Moon,
@@ -19,6 +20,8 @@ import type {
   GeneratedTaskDraft,
   OpenCodeConfig,
   OpenCodeSessionRecord,
+  PipelineMode,
+  PipelineRunRecord,
   ProgressReport,
   Project,
   TaskItem,
@@ -28,26 +31,41 @@ import {
   createProject,
   createTask,
   createTasksBatch,
+  deletePipelineRun,
   deleteTask,
   ensureUserProfile,
   loadOpenCodeConfig,
   recordOpenCodeDispatchResult,
   saveOpenCodeConfig,
+  savePipelineRun,
   saveProgressReport,
   seedStarterWorkspace,
   subscribeOpenCodeSessions,
+  subscribePipelineRuns,
   subscribeProgressReports,
   subscribeProjects,
   subscribeTasks,
   updateTaskDetails,
   updateTaskStatus,
 } from './services/firestoreService';
-import { dispatchTaskToOpenCode, sendOpenCodeFollowUp } from './services/aiService';
+import {
+  cancelOpenCodeDispatch,
+  createOpenCodeIdempotencyKey,
+  dispatchTaskToOpenCode,
+  OpenCodeCancelledClientError,
+  sendOpenCodeFollowUp,
+} from './services/aiService';
+import {
+  exportProjectBackupJson,
+  exportTasksToCsv,
+  parseProjectBackupTasks,
+} from './utils/projectExport';
 import { STATUS_LABELS } from './constants/labels';
 import { KanbanBoard } from './components/KanbanBoard';
 import { BacklogView } from './components/BacklogView';
 import { AIProgressView } from './components/AIProgressView';
 import { OpenCodeProviderView } from './components/OpenCodeProviderView';
+import { PipelineWorkspaceView } from './components/PipelineWorkspaceView';
 import { TaskDrawer } from './components/TaskDrawer';
 import { AITaskGeneratorModal } from './components/AITaskGeneratorModal';
 import { CreateProjectModal } from './components/CreateProjectModal';
@@ -62,12 +80,15 @@ const DEFAULT_OPENCODE_CONFIG: OpenCodeConfig = {
   providerId: 'google',
   modelId: 'gemini-4-hydrogen',
   workspacePath: '',
+  gitBranch: '',
+  timeoutMs: 25000,
   autoSyncProgress: true,
 };
 
 const TAB_TITLES: Record<WorkspaceTab, string> = {
   board: 'Канбан-доска',
   backlog: 'Бэклог и Спринты',
+  pipeline: 'AI-Пайплайн (3 режима)',
   progress: 'AI-Трекер прогресса',
   opencode: 'Провайдер OpenCode',
 };
@@ -91,9 +112,12 @@ export default function App() {
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [reports, setReports] = useState<ProgressReport[]>([]);
   const [openCodeSessions, setOpenCodeSessions] = useState<OpenCodeSessionRecord[]>([]);
+  const [pipelineRuns, setPipelineRuns] = useState<PipelineRunRecord[]>([]);
   const [openCodeConfig, setOpenCodeConfig] = useState<OpenCodeConfig>(DEFAULT_OPENCODE_CONFIG);
 
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('board');
+  const [pipelineMode, setPipelineMode] = useState<PipelineMode>('ideas');
+  const [pipelineTaskId, setPipelineTaskId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
 
@@ -105,10 +129,14 @@ export default function App() {
   const [showCommandPalette, setShowCommandPalette] = useState(false);
 
   const [dispatchingTaskId, setDispatchingTaskId] = useState<string | null>(null);
+  const dispatchControllersRef = useRef<
+    Map<string, { controller: AbortController; idempotencyKey: string }>
+  >(new Map());
   const [seedingStarter, setSeedingStarter] = useState(false);
   const [bannerNotice, setBannerNotice] = useState<{
     type: 'info' | 'error';
     text: string;
+    retryTask?: { task: TaskItem; targetStatus?: TaskStatus };
   } | null>(null);
 
   // Sync Tailwind dark class on <html>
@@ -153,6 +181,7 @@ export default function App() {
         setTasks([]);
         setReports([]);
         setOpenCodeSessions([]);
+        setPipelineRuns([]);
         setProjectsLoaded(false);
       }
     });
@@ -192,17 +221,20 @@ export default function App() {
       setTasks([]);
       setReports([]);
       setOpenCodeSessions([]);
+      setPipelineRuns([]);
       return;
     }
 
     const unsubTasks = subscribeTasks(user.uid, confirmedProjectId, setTasks);
     const unsubReports = subscribeProgressReports(user.uid, confirmedProjectId, setReports);
     const unsubSessions = subscribeOpenCodeSessions(user.uid, confirmedProjectId, setOpenCodeSessions);
+    const unsubPipeline = subscribePipelineRuns(user.uid, confirmedProjectId, setPipelineRuns);
 
     return () => {
       unsubTasks();
       unsubReports();
       unsubSessions();
+      unsubPipeline();
     };
   }, [authReady, user, confirmedProjectId]);
 
@@ -246,14 +278,29 @@ export default function App() {
     }
   };
 
+  const handleCancelOpenCode = (taskId: string) => {
+    const active = dispatchControllersRef.current.get(taskId);
+    if (!active) return;
+    active.controller.abort(new OpenCodeCancelledClientError());
+    void cancelOpenCodeDispatch(active.idempotencyKey);
+  };
+
   const handleDispatchOpenCode = async (task: TaskItem, targetStatus?: TaskStatus) => {
     if (!user || !activeProject) return;
+    if (dispatchControllersRef.current.has(task.id)) return;
+
+    const controller = new AbortController();
+    const idempotencyKey = createOpenCodeIdempotencyKey(task.id);
+    dispatchControllersRef.current.set(task.id, { controller, idempotencyKey });
     setDispatchingTaskId(task.id);
     setBannerNotice(null);
+
     try {
       const result = await dispatchTaskToOpenCode({
         task,
         config: openCodeConfig,
+        idempotencyKey,
+        signal: controller.signal,
       });
 
       const promptSummary = `${task.issueKey}: ${task.title}`;
@@ -281,12 +328,114 @@ export default function App() {
         text: `Задача ${task.issueKey} выполнена через ${result.providerLabel}. Статус обновлён → «${STATUS_LABELS[nextStatus]}».`,
       });
     } catch (err) {
+      const isCancelled =
+        err instanceof OpenCodeCancelledClientError || controller.signal.aborted;
+      const errMessage = isCancelled
+        ? 'Выполнение задачи в OpenCode отменено пользователем.'
+        : err instanceof Error
+          ? err.message
+          : 'Не удалось отправить задачу в OpenCode.';
+
+      try {
+        await recordOpenCodeDispatchResult(user.uid, activeProject.id, task, {
+          externalSessionId: task.opencodeSessionId || idempotencyKey,
+          providerId: openCodeConfig.providerId,
+          modelId: openCodeConfig.modelId,
+          prompt: `${task.issueKey}: ${task.title}`,
+          output: errMessage,
+          status: isCancelled ? 'cancelled' : 'failed',
+        });
+      } catch {
+        // Ignore secondary Firestore log failure
+      }
+
       setBannerNotice({
-        type: 'error',
-        text: err instanceof Error ? err.message : 'Не удалось отправить задачу в OpenCode.',
+        type: isCancelled ? 'info' : 'error',
+        text: `${task.issueKey}: ${errMessage}`,
+        retryTask: { task, targetStatus },
       });
     } finally {
-      setDispatchingTaskId(null);
+      dispatchControllersRef.current.delete(task.id);
+      setDispatchingTaskId((prev) => (prev === task.id ? null : prev));
+    }
+  };
+
+  const triggerDownload = (filename: string, content: string, mimeType: string) => {
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleExportCsv = () => {
+    if (!activeProject) return;
+    const csv = exportTasksToCsv(filteredTasks);
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    triggerDownload(
+      `${activeProject.key.toLowerCase()}-tasks-${dateStamp}.csv`,
+      csv,
+      'text/csv;charset=utf-8;',
+    );
+    setBannerNotice({
+      type: 'info',
+      text: `Экспортировано задач в CSV: ${filteredTasks.length}.`,
+    });
+  };
+
+  const handleExportJson = () => {
+    if (!activeProject) return;
+    const json = exportProjectBackupJson({
+      project: activeProject,
+      tasks,
+      reports,
+      sessions: openCodeSessions,
+      pipelineRuns,
+    });
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    triggerDownload(
+      `${activeProject.key.toLowerCase()}-backup-${dateStamp}.json`,
+      json,
+      'application/json;charset=utf-8;',
+    );
+    setBannerNotice({
+      type: 'info',
+      text: `Сохранён полный JSON-бэкап проекта ${activeProject.key} (${tasks.length} задач).`,
+    });
+  };
+
+  const handleImportJson = async (rawJson: string) => {
+    if (!user || !activeProject) return;
+    try {
+      const parsed = parseProjectBackupTasks(rawJson);
+      let runningCounter = activeProject.taskCounter || 0;
+      for (let i = 0; i < parsed.tasks.length; i += 15) {
+        const chunk = parsed.tasks.slice(i, i + 15);
+        await createTasksBatch(
+          user.uid,
+          { ...activeProject, taskCounter: runningCounter },
+          chunk.map((t) => ({
+            ...t,
+            assigneeName: t.assigneeName || user.displayName || 'Команда',
+          })),
+        );
+        runningCounter += chunk.length;
+      }
+      setBannerNotice({
+        type: 'info',
+        text: `Импортировано задач из JSON: ${parsed.tasks.length}${
+          parsed.sourceProjectName ? ` (источник: ${parsed.sourceProjectName})` : ''
+        }.`,
+      });
+    } catch (err) {
+      setBannerNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Не удалось импортировать JSON-бэкап.',
+      });
     }
   };
 
@@ -444,6 +593,7 @@ export default function App() {
               [
                 { id: 'board', label: 'Канбан-доска', icon: Kanban },
                 { id: 'backlog', label: 'Бэклог и Спринты', icon: ListTodo },
+                { id: 'pipeline', label: 'AI-Пайплайн (3 режима)', icon: Layers },
                 { id: 'progress', label: 'AI-Трекер прогресса', icon: Activity },
                 { id: 'opencode', label: 'Провайдер OpenCode', icon: Cpu },
               ] as const
@@ -451,19 +601,50 @@ export default function App() {
               const Icon = item.icon;
               const active = activeTab === item.id;
               return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setActiveTab(item.id)}
-                  className={`w-full flex items-center gap-2.5 px-3 py-2 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
-                    active
-                      ? 'bg-blue-600 text-white'
-                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/70 hover:text-slate-900 dark:hover:text-slate-100'
-                  }`}
-                >
-                  <Icon className="w-4 h-4 shrink-0" />
-                  <span className="truncate">{item.label}</span>
-                </button>
+                <div key={item.id} className="space-y-1">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab(item.id)}
+                    className={`w-full flex items-center gap-2.5 px-3 py-2 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                      active
+                        ? 'bg-blue-600 text-white'
+                        : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/70 hover:text-slate-900 dark:hover:text-slate-100'
+                    }`}
+                  >
+                    <Icon className="w-4 h-4 shrink-0" />
+                    <span className="truncate">{item.label}</span>
+                  </button>
+                  {item.id === 'pipeline' && (
+                    <div className="pl-6 space-y-0.5">
+                      {(
+                        [
+                          { mode: 'ideas', label: '01. Идеи и задачи' },
+                          { mode: 'solutions', label: '02. Решения и варианты' },
+                          { mode: 'feedback', label: '03. Фидбек и тесты' },
+                        ] as const
+                      ).map((sub) => {
+                        const subActive = activeTab === 'pipeline' && pipelineMode === sub.mode;
+                        return (
+                          <button
+                            key={sub.mode}
+                            type="button"
+                            onClick={() => {
+                              setPipelineMode(sub.mode);
+                              setActiveTab('pipeline');
+                            }}
+                            className={`w-full text-left px-2.5 py-1.5 text-xs rounded-md transition-colors whitespace-nowrap truncate ${
+                              subActive
+                                ? 'text-blue-600 dark:text-blue-400 bg-blue-50/70 dark:bg-blue-950/30 font-medium'
+                                : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                            }`}
+                          >
+                            {sub.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
               );
             })}
           </nav>
@@ -606,7 +787,23 @@ export default function App() {
                 : 'bg-blue-50 dark:bg-blue-950/30 border-blue-200 dark:border-blue-900/60 text-blue-800 dark:text-blue-300'
             }`}
           >
-            <span>{bannerNotice.text}</span>
+            <div className="flex items-center gap-3 min-w-0">
+              <span>{bannerNotice.text}</span>
+              {bannerNotice.retryTask && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const retry = bannerNotice.retryTask;
+                    if (retry) {
+                      void handleDispatchOpenCode(retry.task, retry.targetStatus);
+                    }
+                  }}
+                  className="font-medium underline hover:opacity-80 whitespace-nowrap shrink-0"
+                >
+                  Повторить
+                </button>
+              )}
+            </div>
             <button
               type="button"
               onClick={() => setBannerNotice(null)}
@@ -657,6 +854,7 @@ export default function App() {
           ) : activeTab === 'board' ? (
             <KanbanBoard
               tasks={filteredTasks}
+              dispatchingTaskId={dispatchingTaskId}
               onSelectTask={(t) => setSelectedTaskId(t.id)}
               onMoveTask={async (task, newStatus) => {
                 await updateTaskStatus(activeProject.id, task.id, newStatus, task.progressPercent);
@@ -666,11 +864,13 @@ export default function App() {
                 setShowCreateTask(true);
               }}
               onDispatchOpenCode={(task) => void handleDispatchOpenCode(task)}
+              onCancelOpenCode={handleCancelOpenCode}
             />
           ) : activeTab === 'backlog' ? (
             <BacklogView
               tasks={filteredTasks}
               activeSprintName={activeProject.activeSprintName}
+              dispatchingTaskId={dispatchingTaskId}
               onSelectTask={(t) => setSelectedTaskId(t.id)}
               onChangeStatus={async (task, status) => {
                 await updateTaskStatus(activeProject.id, task.id, status, task.progressPercent);
@@ -680,6 +880,62 @@ export default function App() {
                 setShowCreateTask(true);
               }}
               onDispatchOpenCode={(task) => void handleDispatchOpenCode(task)}
+              onCancelOpenCode={handleCancelOpenCode}
+              onExportCsv={handleExportCsv}
+              onExportJson={handleExportJson}
+              onImportJson={handleImportJson}
+            />
+          ) : activeTab === 'pipeline' ? (
+            <PipelineWorkspaceView
+              project={activeProject}
+              tasks={tasks}
+              runs={pipelineRuns}
+              openCodeConfig={openCodeConfig}
+              requestedMode={pipelineMode}
+              requestedTaskId={pipelineTaskId}
+              onModeChange={(nextMode) => setPipelineMode(nextMode)}
+              onSaveRun={async (run) => savePipelineRun(user.uid, activeProject.id, run)}
+              onDeleteRun={async (runId) => deletePipelineRun(activeProject.id, runId)}
+              onCreateTasks={async (drafts) => {
+                await createTasksBatch(
+                  user.uid,
+                  activeProject,
+                  drafts.map((d) => ({
+                    ...d,
+                    assigneeName: user.displayName || 'Команда',
+                  })),
+                );
+              }}
+              onSyncTaskFromPipeline={async (task, patch) => {
+                const nextSubtasks = [...(task.subtasks || [])];
+                if (patch.appendSubtasks && patch.appendSubtasks.length > 0) {
+                  patch.appendSubtasks.forEach((title, idx) => {
+                    if (!nextSubtasks.some((s) => s.title === title) && nextSubtasks.length < 20) {
+                      nextSubtasks.push({
+                        id: `pipesub_${Date.now()}_${idx}`,
+                        title: title.slice(0, 200),
+                        done: patch.status === 'done',
+                      });
+                    }
+                  });
+                }
+                const nextDescription = patch.appendDescriptionNote
+                  ? [task.description, patch.appendDescriptionNote].filter(Boolean).join('\n\n')
+                  : task.description;
+                await updateTaskDetails(activeProject.id, task.id, {
+                  title: task.title,
+                  description: nextDescription,
+                  priority: task.priority,
+                  type: task.type,
+                  storyPoints: task.storyPoints,
+                  sprintName: task.sprintName,
+                  assigneeName: task.assigneeName,
+                  subtasks: nextSubtasks,
+                  tags: task.tags,
+                  progressPercent: patch.progressPercent ?? task.progressPercent,
+                  status: patch.status ?? task.status,
+                });
+              }}
             />
           ) : activeTab === 'progress' ? (
             <AIProgressView
@@ -720,8 +976,12 @@ export default function App() {
           setSelectedTaskId(null);
         }}
         onDispatchOpenCode={handleDispatchOpenCode}
+        onCancelOpenCode={handleCancelOpenCode}
         onFollowUpOpenCode={async (task, instruction) => {
           if (!user || !activeProject) return;
+          const controller = new AbortController();
+          const key = createOpenCodeIdempotencyKey(`${task.id}_followup`);
+          dispatchControllersRef.current.set(task.id, { controller, idempotencyKey: key });
           setDispatchingTaskId(task.id);
           setBannerNotice(null);
           try {
@@ -729,6 +989,7 @@ export default function App() {
               task,
               instruction,
               config: openCodeConfig,
+              signal: controller.signal,
             });
             await recordOpenCodeDispatchResult(user.uid, activeProject.id, task, {
               externalSessionId: result.externalSessionId,
@@ -743,13 +1004,26 @@ export default function App() {
               text: `Ответ от ${result.providerLabel} для ${task.issueKey} сохранён.`,
             });
           } catch (err) {
+            const isCancelled =
+              err instanceof OpenCodeCancelledClientError || controller.signal.aborted;
             setBannerNotice({
-              type: 'error',
-              text: err instanceof Error ? err.message : 'Ошибка уточнения в OpenCode.',
+              type: isCancelled ? 'info' : 'error',
+              text: isCancelled
+                ? 'Уточнение для OpenCode отменено.'
+                : err instanceof Error
+                  ? err.message
+                  : 'Ошибка уточнения в OpenCode.',
             });
           } finally {
-            setDispatchingTaskId(null);
+            dispatchControllersRef.current.delete(task.id);
+            setDispatchingTaskId((prev) => (prev === task.id ? null : prev));
           }
+        }}
+        onOpenInPipeline={(task, mode) => {
+          setPipelineTaskId(task.id);
+          setPipelineMode(mode);
+          setActiveTab('pipeline');
+          setSelectedTaskId(null);
         }}
         isDispatchingOpenCode={dispatchingTaskId === selectedTask?.id}
       />
@@ -812,6 +1086,10 @@ export default function App() {
         onClose={() => setShowCommandPalette(false)}
         onSelectTask={(t) => setSelectedTaskId(t.id)}
         onSwitchTab={setActiveTab}
+        onOpenPipelineMode={(mode) => {
+          setPipelineMode(mode);
+          setActiveTab('pipeline');
+        }}
         onOpenNewTask={() => {
           setCreateTaskDefaultStatus('todo');
           setShowCreateTask(true);

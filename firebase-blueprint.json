@@ -68,6 +68,13 @@
           "type": "string",
           "maxLength": 300
         },
+        "gitBranch": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "timeoutMs": {
+          "type": "integer"
+        },
         "autoSyncProgress": {
           "type": "boolean"
         },
@@ -201,7 +208,7 @@
         },
         "opencodeStatus": {
           "type": "string",
-          "enum": ["none", "queued", "running", "completed", "failed"]
+          "enum": ["none", "queued", "running", "completed", "failed", "cancelled"]
         },
         "opencodeSummary": {
           "type": "string",
@@ -351,7 +358,7 @@
         },
         "status": {
           "type": "string",
-          "enum": ["queued", "running", "completed", "failed"]
+          "enum": ["queued", "running", "completed", "failed", "cancelled"]
         },
         "createdAt": {
           "type": "string",
@@ -375,6 +382,35 @@
         "status",
         "createdAt",
         "updatedAt"
+      ]
+    },
+    "PipelineRun": {
+      "title": "PipelineRun",
+      "description": "3-mode AI pipeline session linking ideas, solution variants, and feedback testing",
+      "type": "object",
+      "properties": {
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "topic": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "linkedTaskId": { "type": "string", "maxLength": 128 },
+        "linkedTaskKey": { "type": "string", "maxLength": 20 },
+        "activeMode": { "type": "string", "enum": ["ideas", "solutions", "feedback"] },
+        "selectedIdeaId": { "type": "string", "maxLength": 80 },
+        "selectedVariantId": { "type": "string", "maxLength": 80 },
+        "usefulnessRating": { "type": "integer" },
+        "verdict": { "type": "string", "enum": ["pending", "approved", "needs_revision", "blocked"] },
+        "feedbackNotes": { "type": "string", "maxLength": 2000 },
+        "aiRefinementPlan": { "type": "string", "maxLength": 4000 },
+        "providerUsed": { "type": "string", "maxLength": 80 },
+        "payloadJson": { "type": "string", "maxLength": 24000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "projectId", "ownerId", "topic", "linkedTaskId", "linkedTaskKey",
+        "activeMode", "selectedIdeaId", "selectedVariantId", "usefulnessRating",
+        "verdict", "feedbackNotes", "aiRefinementPlan", "providerUsed", "payloadJson",
+        "createdAt", "updatedAt"
       ]
     }
   },
@@ -402,6 +438,10 @@
     "/projects/{projectId}/opencodeSessions/{sessionId}": {
       "schema": { "$ref": "#/entities/OpenCodeSession" },
       "description": "OpenCode provider agent sessions linked to project tasks"
+    },
+    "/projects/{projectId}/pipelineRuns/{runId}": {
+      "schema": { "$ref": "#/entities/PipelineRun" },
+      "description": "3-mode AI pipeline runs (ideas, solutions comparison, feedback evaluation)"
     }
   }
 }

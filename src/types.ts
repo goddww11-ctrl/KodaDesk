@@ -1,7 +1,13 @@
 export type TaskStatus = 'backlog' | 'todo' | 'in_progress' | 'in_review' | 'done';
 export type TaskPriority = 'low' | 'medium' | 'high' | 'critical';
 export type TaskType = 'feature' | 'bug' | 'chore' | 'research';
-export type OpenCodeTaskStatus = 'none' | 'queued' | 'running' | 'completed' | 'failed';
+export type OpenCodeTaskStatus =
+  | 'none'
+  | 'queued'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
 export type OpenCodeMode = 'builtin_gemini' | 'local_server' | 'zen_gateway';
 export type SprintHealth = 'on_track' | 'at_risk' | 'blocked';
 
@@ -68,6 +74,8 @@ export interface OpenCodeConfig {
   providerId: string;
   modelId: string;
   workspacePath: string;
+  gitBranch?: string;
+  timeoutMs?: number;
   autoSyncProgress: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -84,7 +92,7 @@ export interface OpenCodeSessionRecord {
   modelId: string;
   prompt: string;
   output: string;
-  status: 'queued' | 'running' | 'completed' | 'failed';
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -105,3 +113,55 @@ export interface OpenCodeProviderCatalogItem {
   providerName: string;
   models: { id: string; name: string; context?: string }[];
 }
+
+export type PipelineMode = 'ideas' | 'solutions' | 'feedback';
+export type PipelineFeedbackVerdict = 'pending' | 'approved' | 'needs_revision' | 'blocked';
+
+export interface PipelineIdeaItem {
+  id: string;
+  title: string;
+  problem: string;
+  valueProposition: string;
+  taskDraft: GeneratedTaskDraft;
+}
+
+export interface PipelineSolutionVariant {
+  id: string;
+  label: string;
+  approach: string;
+  architectureSteps: string[];
+  pros: string[];
+  cons: string[];
+  effortLabel: string;
+  riskLevel: 'low' | 'medium' | 'high';
+  testChecklist: string[];
+}
+
+export interface PipelineTestCheckItem {
+  id: string;
+  title: string;
+  passed: boolean;
+}
+
+export interface PipelineRunRecord {
+  id: string;
+  projectId: string;
+  ownerId: string;
+  topic: string;
+  linkedTaskId: string;
+  linkedTaskKey: string;
+  activeMode: PipelineMode;
+  selectedIdeaId: string;
+  selectedVariantId: string;
+  usefulnessRating: number;
+  verdict: PipelineFeedbackVerdict;
+  feedbackNotes: string;
+  aiRefinementPlan: string;
+  providerUsed: string;
+  ideas: PipelineIdeaItem[];
+  variants: PipelineSolutionVariant[];
+  testChecklist: PipelineTestCheckItem[];
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+

@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { Bot, Cpu, Plus, Terminal } from 'lucide-react';
+import React, { useMemo, useRef, useState } from 'react';
+import { Bot, Cpu, Download, Loader2, Plus, RotateCcw, Terminal, Upload, X } from 'lucide-react';
 import type { TaskItem, TaskPriority, TaskStatus, TaskType } from '../types';
 import {
   PRIORITY_LABELS,
@@ -12,20 +12,32 @@ import {
 interface BacklogViewProps {
   tasks: TaskItem[];
   activeSprintName: string;
+  dispatchingTaskId?: string | null;
   onSelectTask: (task: TaskItem) => void;
   onChangeStatus: (task: TaskItem, status: TaskStatus) => Promise<void>;
   onOpenNewTask: (status?: TaskStatus) => void;
   onDispatchOpenCode: (task: TaskItem) => void;
+  onCancelOpenCode?: (taskId: string) => void;
+  onExportCsv?: () => void;
+  onExportJson?: () => void;
+  onImportJson?: (rawJson: string) => Promise<void>;
 }
 
 export const BacklogView: React.FC<BacklogViewProps> = ({
   tasks,
   activeSprintName,
+  dispatchingTaskId,
   onSelectTask,
   onChangeStatus,
   onOpenNewTask,
   onDispatchOpenCode,
+  onCancelOpenCode,
+  onExportCsv,
+  onExportJson,
+  onImportJson,
 }) => {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [importing, setImporting] = useState(false);
   const [statusFilter, setStatusFilter] = useState<'all' | TaskStatus>('all');
   const [priorityFilter, setPriorityFilter] = useState<'all' | TaskPriority>('all');
   const [typeFilter, setTypeFilter] = useState<'all' | TaskType>('all');
@@ -102,10 +114,68 @@ export const BacklogView: React.FC<BacklogViewProps> = ({
           </select>
         </div>
 
-        <div className="flex items-center gap-4">
-          <div className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums mr-2">
             {activeSprintName} · {doneSp}/{totalSp} SP
           </div>
+
+          {onExportCsv && (
+            <button
+              type="button"
+              onClick={onExportCsv}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+              title="Экспорт таблицы задач в CSV"
+            >
+              <Download className="w-3.5 h-3.5" />
+              CSV
+            </button>
+          )}
+
+          {onExportJson && (
+            <button
+              type="button"
+              onClick={onExportJson}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+              title="Полный JSON-бэкап проекта"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Бэкап JSON
+            </button>
+          )}
+
+          {onImportJson && (
+            <>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".json,application/json"
+                className="hidden"
+                onChange={async (e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = '';
+                  if (!file) return;
+                  setImporting(true);
+                  try {
+                    const text = await file.text();
+                    await onImportJson(text);
+                  } finally {
+                    setImporting(false);
+                  }
+                }}
+              />
+              <button
+                type="button"
+                disabled={importing}
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                title="Восстановить или импортировать задачи из JSON-бэкапа"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                {importing ? 'Импорт...' : 'Импорт JSON'}
+              </button>
+            </>
+          )}
+
           <button
             type="button"
             onClick={() => onOpenNewTask('backlog')}
@@ -188,7 +258,33 @@ export const BacklogView: React.FC<BacklogViewProps> = ({
                       className="px-4 text-right whitespace-nowrap"
                       onClick={(e) => e.stopPropagation()}
                     >
-                      {task.opencodeStatus !== 'none' ? (
+                      {dispatchingTaskId === task.id ? (
+                        <div className="inline-flex items-center justify-end gap-2">
+                          <span className="inline-flex items-center gap-1 text-xs font-mono text-blue-600 dark:text-blue-400">
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            Выполняется
+                          </span>
+                          {onCancelOpenCode && (
+                            <button
+                              type="button"
+                              onClick={() => onCancelOpenCode(task.id)}
+                              className="inline-flex items-center gap-0.5 text-xs font-medium text-red-600 dark:text-red-400 hover:underline"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                              Отмена
+                            </button>
+                          )}
+                        </div>
+                      ) : task.opencodeStatus === 'failed' || task.opencodeStatus === 'cancelled' ? (
+                        <button
+                          type="button"
+                          onClick={() => onDispatchOpenCode(task)}
+                          className="inline-flex items-center gap-1 text-xs font-medium text-amber-600 dark:text-amber-400 hover:underline"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          {task.opencodeStatus === 'cancelled' ? 'Отменено · Повтор' : 'Ошибка · Повтор'}
+                        </button>
+                      ) : task.opencodeStatus !== 'none' ? (
                         <span className="inline-flex items-center gap-1 text-xs font-mono text-emerald-600 dark:text-emerald-400">
                           <Cpu className="w-3.5 h-3.5" />
                           {task.opencodeStatus === 'completed' ? 'Готов' : task.opencodeStatus}

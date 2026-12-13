@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { Bot, Cpu, Kanban, ListTodo, Plus, Search, X } from 'lucide-react';
-import type { TaskItem } from '../types';
+import { Bot, Cpu, FlaskConical, GitBranch, Kanban, Lightbulb, ListTodo, Plus, Search, X } from 'lucide-react';
+import type { PipelineMode, TaskItem } from '../types';
 
-export type WorkspaceTab = 'board' | 'backlog' | 'progress' | 'opencode';
+export type WorkspaceTab = 'board' | 'backlog' | 'pipeline' | 'progress' | 'opencode';
 
 interface CommandPaletteProps {
   open: boolean;
@@ -10,6 +10,7 @@ interface CommandPaletteProps {
   onClose: () => void;
   onSelectTask: (task: TaskItem) => void;
   onSwitchTab: (tab: WorkspaceTab) => void;
+  onOpenPipelineMode: (mode: PipelineMode) => void;
   onOpenNewTask: () => void;
   onOpenAIGenerator: () => void;
 }
@@ -20,6 +21,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onClose,
   onSelectTask,
   onSwitchTab,
+  onOpenPipelineMode,
   onOpenNewTask,
   onOpenAIGenerator,
 }) => {
@@ -96,6 +98,39 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             >
               <Bot className="w-3.5 h-3.5 text-blue-500" />
               AI-генератор задач
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onOpenPipelineMode('ideas');
+                onClose();
+              }}
+              className="flex items-center gap-2 px-3 py-2 text-xs rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200 text-left"
+            >
+              <Lightbulb className="w-3.5 h-3.5 text-amber-500" />
+              Пайплайн: Идеи и задачи
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onOpenPipelineMode('solutions');
+                onClose();
+              }}
+              className="flex items-center gap-2 px-3 py-2 text-xs rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200 text-left"
+            >
+              <GitBranch className="w-3.5 h-3.5 text-blue-500" />
+              Пайплайн: Решения
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onOpenPipelineMode('feedback');
+                onClose();
+              }}
+              className="flex items-center gap-2 px-3 py-2 text-xs rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200 text-left"
+            >
+              <FlaskConical className="w-3.5 h-3.5 text-emerald-500" />
+              Пайплайн: Тесты и фидбек
             </button>
             <button
               type="button"

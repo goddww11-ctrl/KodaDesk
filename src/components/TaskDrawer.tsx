@@ -3,7 +3,10 @@ import {
   Bot,
   CheckSquare,
   Cpu,
+  FlaskConical,
+  GitBranch,
   Plus,
+  RotateCcw,
   Send,
   Square,
   Terminal,
@@ -12,6 +15,7 @@ import {
 } from 'lucide-react';
 import type {
   OpenCodeConfig,
+  PipelineMode,
   SubtaskItem,
   TaskItem,
   TaskPriority,
@@ -43,7 +47,9 @@ interface TaskDrawerProps {
   ) => Promise<void>;
   onDelete: (taskId: string) => Promise<void>;
   onDispatchOpenCode: (task: TaskItem, targetStatus?: TaskStatus) => Promise<void>;
+  onCancelOpenCode: (taskId: string) => void;
   onFollowUpOpenCode: (task: TaskItem, instruction: string) => Promise<void>;
+  onOpenInPipeline: (task: TaskItem, mode: PipelineMode) => void;
   isDispatchingOpenCode: boolean;
 }
 
@@ -54,7 +60,9 @@ export const TaskDrawer: React.FC<TaskDrawerProps> = ({
   onSave,
   onDelete,
   onDispatchOpenCode,
+  onCancelOpenCode,
   onFollowUpOpenCode,
+  onOpenInPipeline,
   isDispatchingOpenCode,
 }) => {
   const [title, setTitle] = useState('');
@@ -466,31 +474,83 @@ export const TaskDrawer: React.FC<TaskDrawerProps> = ({
                   Провайдер: {openCodeConfig.providerId}/{openCodeConfig.modelId}
                 </p>
               </div>
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <button
                   type="button"
-                  disabled={isDispatchingOpenCode}
-                  onClick={() => void onDispatchOpenCode(task)}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                  onClick={() => onOpenInPipeline(task, 'solutions')}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
                 >
-                  <Terminal className="w-3.5 h-3.5" />
-                  {isDispatchingOpenCode ? 'Выполняется...' : 'В OpenCode'}
+                  <GitBranch className="w-3.5 h-3.5 text-blue-500" />
+                  Варианты решения
                 </button>
                 <button
                   type="button"
-                  disabled={isDispatchingOpenCode}
-                  onClick={() => void onDispatchOpenCode(task, 'done')}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                  onClick={() => onOpenInPipeline(task, 'feedback')}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
                 >
-                  {isDispatchingOpenCode ? 'Выполняется...' : 'Выполнить → Готово'}
+                  <FlaskConical className="w-3.5 h-3.5 text-emerald-500" />
+                  Тесты и фидбек
                 </button>
+                {isDispatchingOpenCode ? (
+                  <button
+                    type="button"
+                    onClick={() => onCancelOpenCode(task.id)}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-red-300 dark:border-red-900/70 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-950/50 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    Отменить выполнение
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void onDispatchOpenCode(task)}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      {task.opencodeStatus === 'failed' || task.opencodeStatus === 'cancelled' ? (
+                        <RotateCcw className="w-3.5 h-3.5 text-amber-500" />
+                      ) : (
+                        <Terminal className="w-3.5 h-3.5" />
+                      )}
+                      {task.opencodeStatus === 'failed' || task.opencodeStatus === 'cancelled'
+                        ? 'Повторить в OpenCode'
+                        : 'В OpenCode'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void onDispatchOpenCode(task, 'done')}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      Выполнить → Готово
+                    </button>
+                  </>
+                )}
               </div>
             </div>
 
             {task.opencodeSummary && (
               <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/80 p-3.5 space-y-3">
                 <div className="text-xs font-mono text-slate-500 dark:text-slate-400">
-                  Сессия: {task.opencodeSessionId || 'local'} · Статус: {task.opencodeStatus}
+                  Сессия: {task.opencodeSessionId || 'local'} · Статус:{' '}
+                  <span
+                    className={
+                      task.opencodeStatus === 'completed'
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : task.opencodeStatus === 'failed'
+                          ? 'text-red-600 dark:text-red-400'
+                          : task.opencodeStatus === 'cancelled'
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : ''
+                    }
+                  >
+                    {task.opencodeStatus === 'completed'
+                      ? 'Выполнено'
+                      : task.opencodeStatus === 'failed'
+                        ? 'Ошибка'
+                        : task.opencodeStatus === 'cancelled'
+                          ? 'Отменено'
+                          : task.opencodeStatus}
+                  </span>
                 </div>
                 <pre className="text-xs font-mono whitespace-pre-wrap text-slate-700 dark:text-slate-300 max-h-60 overflow-y-auto leading-relaxed">
                   {task.opencodeSummary}

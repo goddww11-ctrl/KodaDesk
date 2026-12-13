@@ -48,6 +48,12 @@ jobs:
       - name: TypeScript typecheck
         run: npm run lint
 
+      - name: Run automated tests
+        run: npm test
+
+      - name: Lint Firestore security rules
+        run: npx eslint firestore.rules
+
       - name: Build frontend (Vite)
         run: npm run build
 
